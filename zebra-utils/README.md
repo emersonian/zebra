@@ -8,6 +8,7 @@ Tools for maintaining and testing Zebra:
 - [zcash-rpc-diff](#zcash-rpc-diff)
 - [scanning-results-reader](#scanning-results-reader)
 - [openapi-generator](#openapi-generator)
+- [zebra-cache-check](#zebra-cache-check)
 
 Binaries are easier to use if they are located in your system execution path.
 
@@ -310,3 +311,95 @@ Find more examples inside the `zebra-rpc/src/methods.rs` and the `zebra-rpc/src/
 
 The generator will detect new methods added if they are members of the `Rpc` trait for the `zebra-rpc/src/methods.rs` file and inside the `GetBlockTemplateRpc` in the file `zebra-rpc/src/methods/get_block_template_rpcs.rs`.
 
+
+## zebra-cache-check
+
+This utility verifies that two Zebra state caches contain exactly the same data,
+and can produce digest manifests for PGP-signed snapshot sharing. It is designed
+to let anyone publish a snapshot of their synced cache so others can sync faster,
+without having to trust the publisher: the recipient can prove the data matches
+their own node, or matches a signed digest.
+
+Zebra stores its state in a RocksDB database. The on-disk SST files are **not**
+reproducible byte-for-byte — they embed timestamps and depend on compaction
+history, compression, and bloom-filter settings — so hashing the raw files is
+useless for comparing two independently synced nodes. The *logical* contents,
+however (every key/value pair in every column family, in RocksDB's canonical
+sorted key order), are deterministic for a given validated chain. This tool reads
+that logical content and compares or digests it. The cache is always opened
+**read-only**, so it is never modified and `zebrad` does not need to be stopped.
+
+### Building
+
+```console
+cargo install --bin zebra-cache-check --features zebra-cache-check --path zebra-utils
+# or, from a checkout:
+cargo run --bin zebra-cache-check --features zebra-cache-check -- --help
+```
+
+### Comparing two caches
+
+Point `--ours` at your own cache and `--theirs` at a downloaded snapshot. The
+paths are the directories that contain the RocksDB `CURRENT` file, e.g.
+`~/.cache/zebra/state/v26/mainnet` (if you point at a parent directory the tool
+will try to locate the database inside it):
+
+```console
+zebra-cache-check compare --ours ~/.cache/zebra/state/v26/mainnet --theirs /mnt/snapshot/state/v26/mainnet
+```
+
+It walks both databases in lockstep and reports, per column family, any value
+differences and any keys present on only one side, printing the first differing
+keys (raise `--limit` to see more). It exits non-zero if the caches differ.
+
+### Publishing a signed snapshot
+
+A snapshot provider computes a digest manifest and signs it with PGP:
+
+```console
+# 1. Compute a manifest: a SHA-256 digest of every column family plus one root digest
+zebra-cache-check digest --cache ~/.cache/zebra/state/v26/mainnet --output manifest.json
+
+# 2. Sign it with your PGP key
+gpg --detach-sign --armor manifest.json
+
+# 3. Publish the snapshot archive alongside manifest.json and manifest.json.asc
+```
+
+A downloader verifies the signature, then checks the cache against the manifest:
+
+```console
+# 1. Verify the manifest was signed by the expected key
+gpg --verify manifest.json.asc manifest.json
+
+# 2. Re-derive the cache's digest and confirm it matches the signed manifest
+zebra-cache-check verify --cache /mnt/snapshot/state/v26/mainnet --manifest manifest.json
+```
+
+`verify` exits non-zero (and reports which column families differ) if the cache
+does not match the manifest.
+
+### Notes on determinism
+
+The root digest is a single hash over the entire logical state, so it is a
+compact fingerprint of the whole cache — conceptually the same trick a blockchain
+uses, where each block hash commits to all prior history. For a fast sanity check
+of just the chain (not Zebra's derived indexes) you can instead compare the
+`getbestblockhash` and `getblockcount` RPC results of the two nodes: the tip hash
+already cryptographically commits to every block in the validated history.
+
+For two caches to be byte-identical at the logical level they must contain the
+same finalized data. To make a snapshot maximally reproducible:
+
+- Snapshot only the **finalized** (on-disk) state, after stopping `zebrad`
+  cleanly, so no non-finalized blocks or in-flight writes are included.
+- Snapshot at a fixed, well-below-tip height (e.g. a checkpoint height) so every
+  publisher who stops at that height has committed exactly the same blocks. The
+  last ~100 blocks near the tip can still be reorged, so they may legitimately
+  differ between nodes.
+- Compact the database before snapshotting (`zebrad` does this on a clean
+  shutdown) so the logical contents are fully flushed from the write-ahead log.
+
+Under those conditions, every node that validated the same chain to the same
+finalized height will produce the same root digest, regardless of sync order or
+RocksDB internals.

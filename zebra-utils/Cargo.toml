@@ -41,10 +41,23 @@ name = "openapi-generator"
 path = "src/bin/openapi-generator/main.rs"
 required-features = ["openapi-generator"]
 
+[[bin]]
+name = "zebra-cache-check"
+path = "src/bin/zebra-cache-check/main.rs"
+required-features = ["zebra-cache-check"]
+
 [features]
 default = []
 
 # Each binary has a feature that activates the extra dependencies it needs
+
+# zebra-cache-check reads a Zebra state cache directly with RocksDB, so it does
+# not depend on any other Zebra crate (it works against any Zebra version).
+zebra-cache-check = [
+    "rocksdb",
+    "sha2",
+    "serde",
+]
 
 zebra-checkpoints = [
     "itertools",
@@ -124,4 +137,9 @@ quote = { version = "1.0.37", optional = true }
 serde_yml = { version = "0.0.12", optional = true }
 serde = { version = "1.0.215", features = ["serde_derive"], optional = true }
 indexmap = "2.7.0"
+
+# These crates are needed for the zebra-cache-check binary.
+# Match the RocksDB settings used by zebra-state so the same caches can be read.
+rocksdb = { version = "0.22.0", default-features = false, features = ["lz4"], optional = true }
+sha2 = { version = "0.10.8", optional = true }
 
