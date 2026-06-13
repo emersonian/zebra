@@ -379,6 +379,43 @@ zebra-cache-check verify --cache /mnt/snapshot/state/v26/mainnet --manifest mani
 `verify` exits non-zero (and reports which column families differ) if the cache
 does not match the manifest.
 
+### Reproducible export / import (`dump` and `load`)
+
+A live RocksDB directory is never byte-for-byte reproducible — its SST files
+embed timestamps, random per-session ids, and history-dependent file numbers, so
+two nodes that synced the same chain still produce different files on disk. The
+`dump` subcommand sidesteps this by exporting the cache's *logical* contents to a
+canonical stream (every column family's key/value pairs in sorted order, with no
+timestamps, ids, or file numbers). Two nodes with the same finalized data produce
+a **byte-identical** stream, so the export — not the database directory — is the
+thing to publish and sign:
+
+```console
+# Provider: export to a reproducible stream and sign that exact stream
+zebra-cache-check dump --cache ~/.cache/zebra/state/v26/mainnet --output mainnet.zcache
+gpg --detach-sign --armor mainnet.zcache
+```
+
+Downloaders verify the signature and stream the export straight into a fresh
+cache. `load` rebuilds the database by ingesting the stream in bounded chunks
+(`--chunk-size-mb`, default 256), so peak extra disk use stays near one chunk
+above the final size rather than doubling it:
+
+```console
+gpg --verify mainnet.zcache.asc mainnet.zcache
+# Stream from a download with no intermediate file, low disk overhead:
+curl -fsSL https://example/mainnet.zcache \
+  | zebra-cache-check load --cache ~/.cache/zebra/state/v26/mainnet
+```
+
+The reconstructed database is a normal Zebra cache (Zebra's `version` file is
+restored, so `zebrad` recognises the format). Because the export layer is
+canonical, the import works with whatever RocksDB version the user's Zebra is
+built against — there is no dependence on the provider's exact RocksDB build.
+
+> Point `load --cache` at the version- and network-specific path
+> (e.g. `state/v26/mainnet`) so `zebrad` finds the database.
+
 ### Notes on determinism
 
 The root digest is a single hash over the entire logical state, so it is a

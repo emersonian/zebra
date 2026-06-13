@@ -76,4 +76,50 @@ pub enum Args {
         #[structopt(long)]
         manifest: PathBuf,
     },
+
+    /// Write a cache to a canonical, reproducible export stream.
+    ///
+    /// The stream contains every column family's key/value pairs in sorted
+    /// order, with no timestamps, file numbers, or session ids, so two nodes
+    /// with the same finalized data produce a byte-identical stream. This is the
+    /// artifact to publish and PGP-sign (`gpg --detach-sign export.zcache`). The
+    /// stream's SHA-256 is printed to stderr.
+    Dump {
+        /// Path to the Zebra state cache directory to export.
+        #[structopt(long)]
+        cache: PathBuf,
+
+        /// Write the export stream to this file instead of standard output.
+        #[structopt(long)]
+        output: Option<PathBuf>,
+    },
+
+    /// Reconstruct a cache from an export stream.
+    ///
+    /// Reads a stream produced by `dump` (from a file or standard input, so it
+    /// can be streamed straight from a download) and rebuilds a RocksDB cache by
+    /// ingesting it in bounded chunks, so peak disk use stays near one chunk
+    /// above the final size. The resulting database is a normal Zebra cache.
+    Load {
+        /// Read the export stream from this file instead of standard input.
+        #[structopt(long)]
+        input: Option<PathBuf>,
+
+        /// Path to the (empty or new) cache directory to create.
+        ///
+        /// To be recognised by `zebrad`, this should be the version- and
+        /// network-specific path, e.g. `~/.cache/zebra/state/v26/mainnet`.
+        #[structopt(long)]
+        cache: PathBuf,
+
+        /// Size of each ingested SST chunk, in megabytes. Controls peak extra
+        /// disk use during import.
+        #[structopt(long, default_value = "256")]
+        chunk_size_mb: u64,
+
+        /// Allow loading into a directory that already exists (it must not
+        /// already contain a database).
+        #[structopt(long)]
+        force: bool,
+    },
 }

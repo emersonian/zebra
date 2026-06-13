@@ -21,14 +21,18 @@
 use std::{
     cmp::Ordering,
     fs,
+    io::{BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
 };
 
 use color_eyre::{
-    eyre::{bail, eyre, Context, Result},
+    eyre::{bail, ensure, eyre, Context, Result},
     Help,
 };
-use rocksdb::{DBWithThreadMode, IteratorMode, Options, SingleThreaded, DB};
+use rocksdb::{
+    DBWithThreadMode, IngestExternalFileOptions, IteratorMode, Options, SingleThreaded,
+    SstFileWriter, DB,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use structopt::StructOpt;
@@ -47,6 +51,19 @@ const DIGEST_ALGORITHM: &str = "sha256";
 
 /// How often to log progress while scanning a column family, in entries.
 const PROGRESS_INTERVAL: u64 = 5_000_000;
+
+/// Magic bytes at the start of every export stream.
+const EXPORT_MAGIC: &[u8; 16] = b"zebracacheexport";
+
+/// The export stream format version, bumped on breaking changes.
+const EXPORT_FORMAT_VERSION: u32 = 1;
+
+/// Record tag: a column family header follows (`u32` name length, then name).
+const TAG_CF: u8 = b'C';
+/// Record tag: an entry follows (`u64` key length, key, `u64` value length, value).
+const TAG_ENTRY: u8 = b'K';
+/// Record tag: end of stream.
+const TAG_END: u8 = b'E';
 
 /// A key/value pair read from RocksDB.
 type Entry = (Box<[u8]>, Box<[u8]>);
@@ -105,6 +122,13 @@ fn main() -> Result<()> {
         } => compare(&ours, &theirs, limit),
         Args::Digest { cache, output } => digest(&cache, output.as_deref()),
         Args::Verify { cache, manifest } => verify(&cache, &manifest),
+        Args::Dump { cache, output } => dump(&cache, output.as_deref()),
+        Args::Load {
+            input,
+            cache,
+            chunk_size_mb,
+            force,
+        } => load(input.as_deref(), &cache, chunk_size_mb, force),
     }
 }
 
@@ -484,6 +508,325 @@ fn report_manifest_differences(expected: &Manifest, actual: &Manifest) {
     }
 }
 
+// Dump mode (canonical, reproducible export)
+
+/// A [`Write`] wrapper that SHA-256-hashes and counts everything written through
+/// it, so we can fingerprint the export stream without buffering it.
+struct HashWriter<W> {
+    inner: W,
+    hasher: Sha256,
+    bytes: u64,
+}
+
+impl<W: Write> HashWriter<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+            bytes: 0,
+        }
+    }
+}
+
+impl<W: Write> Write for HashWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let written = self.inner.write(buf)?;
+        self.hasher.update(&buf[..written]);
+        self.bytes += written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Export the cache at `cache` as a canonical stream to `output` (or stdout).
+fn dump(cache: &Path, output: Option<&Path>) -> Result<()> {
+    let dir = resolve_db_dir(cache)?;
+    eprintln!("Exporting cache: {}", dir.display());
+
+    let (stream_digest, bytes, entries) = match output {
+        Some(path) => {
+            let file = fs::File::create(path)
+                .wrap_err_with(|| format!("failed to create {}", path.display()))?;
+            let result = write_export(&dir, BufWriter::new(file))?;
+            eprintln!("Wrote export stream to {}", path.display());
+            result
+        }
+        None => {
+            let stdout = std::io::stdout();
+            write_export(&dir, BufWriter::new(stdout.lock()))?
+        }
+    };
+
+    eprintln!(
+        "Exported {entries} entries, {} of stream.",
+        human_bytes(bytes)
+    );
+    eprintln!("stream sha256: {stream_digest}");
+    eprintln!(
+        "Sign this exact stream for publication, e.g.\n  gpg --detach-sign --armor <stream-file>"
+    );
+    Ok(())
+}
+
+/// Write the canonical export of the database at `dir` to `writer`, returning the
+/// stream's SHA-256, its byte length, and the total entry count.
+fn write_export<W: Write>(dir: &Path, writer: W) -> Result<(String, u64, u64)> {
+    let db = open_read_only(dir)?;
+    let mut cf_names = list_column_families(dir)?;
+    // Emit column families in a deterministic order.
+    cf_names.sort();
+
+    let mut writer = HashWriter::new(writer);
+
+    // Header: magic, format version, and the optional Zebra `version` file.
+    writer.write_all(EXPORT_MAGIC)?;
+    writer.write_all(&EXPORT_FORMAT_VERSION.to_le_bytes())?;
+    match read_db_version(dir) {
+        Some(version) => {
+            writer.write_all(&[1u8])?;
+            write_bytes_u32(&mut writer, version.as_bytes())?;
+        }
+        None => writer.write_all(&[0u8])?,
+    }
+
+    let mut total_entries: u64 = 0;
+    for name in &cf_names {
+        eprintln!("Exporting column family {name:?} ...");
+        writer.write_all(&[TAG_CF])?;
+        write_bytes_u32(&mut writer, name.as_bytes())?;
+
+        let cf = db
+            .cf_handle(name)
+            .ok_or_else(|| eyre!("missing column family {name:?}"))?;
+        let mut iter = db.iterator_cf(&cf, IteratorMode::Start);
+        let mut cf_entries: u64 = 0;
+        while let Some((key, value)) = next_entry(&mut iter, name, "cache")? {
+            writer.write_all(&[TAG_ENTRY])?;
+            write_bytes_u64(&mut writer, &key)?;
+            write_bytes_u64(&mut writer, &value)?;
+            cf_entries += 1;
+            if cf_entries % PROGRESS_INTERVAL == 0 {
+                eprintln!("  ... {cf_entries} entries");
+            }
+        }
+        total_entries += cf_entries;
+    }
+
+    writer.write_all(&[TAG_END])?;
+    writer.flush()?;
+
+    let bytes = writer.bytes;
+    Ok((hex::encode(writer.hasher.finalize()), bytes, total_entries))
+}
+
+// Load mode (streaming reconstruction)
+
+/// Reconstruct a cache at `target` from the export stream at `input` (or stdin).
+fn load(input: Option<&Path>, target: &Path, chunk_size_mb: u64, force: bool) -> Result<()> {
+    ensure!(chunk_size_mb > 0, "--chunk-size-mb must be greater than zero");
+    let chunk_bytes = chunk_size_mb.saturating_mul(1024 * 1024);
+
+    // Refuse to clobber an existing database.
+    if target.join("CURRENT").exists() {
+        bail!(
+            "target {} already contains a database; refusing to overwrite",
+            target.display()
+        );
+    }
+    if target.exists() && !force {
+        let non_empty = fs::read_dir(target)
+            .map(|mut d| d.next().is_some())
+            .unwrap_or(false);
+        ensure!(
+            !non_empty,
+            "target directory {} is not empty; pass --force to load into it anyway",
+            target.display()
+        );
+    }
+    fs::create_dir_all(target)
+        .wrap_err_with(|| format!("failed to create target directory {}", target.display()))?;
+
+    eprintln!("Loading export into {}", target.display());
+
+    let stats = match input {
+        Some(path) => {
+            let file = fs::File::open(path)
+                .wrap_err_with(|| format!("failed to open {}", path.display()))?;
+            load_stream(BufReader::new(file), target, chunk_bytes)?
+        }
+        None => {
+            let stdin = std::io::stdin();
+            load_stream(BufReader::new(stdin.lock()), target, chunk_bytes)?
+        }
+    };
+
+    eprintln!(
+        "\nRESULT: loaded {} entries across {} column families into {}",
+        stats.entries,
+        stats.column_families,
+        target.display()
+    );
+    Ok(())
+}
+
+/// Statistics from a [`load_stream`] run.
+struct LoadStats {
+    entries: u64,
+    column_families: u64,
+}
+
+/// Read a canonical export from `reader` and build a RocksDB cache at `target`,
+/// ingesting each column family in chunks of about `chunk_bytes`.
+fn load_stream<R: Read>(mut reader: R, target: &Path, chunk_bytes: u64) -> Result<LoadStats> {
+    // Header.
+    let mut magic = [0u8; 16];
+    reader
+        .read_exact(&mut magic)
+        .wrap_err("failed to read export header")?;
+    ensure!(&magic == EXPORT_MAGIC, "not a zebra-cache-check export stream");
+    let format_version = read_u32(&mut reader)?;
+    ensure!(
+        format_version == EXPORT_FORMAT_VERSION,
+        "unsupported export format version {format_version}, this tool writes {EXPORT_FORMAT_VERSION}"
+    );
+    let db_version = match read_u8(&mut reader)? {
+        0 => None,
+        1 => Some(read_bytes_u32(&mut reader)?),
+        other => bail!("invalid version-present flag {other} in export header"),
+    };
+
+    // Open a fresh database with just the default column family.
+    let mut opts = Options::default();
+    opts.create_if_missing(true);
+    let mut db = DB::open(&opts, target)
+        .wrap_err_with(|| format!("failed to create database at {}", target.display()))?;
+
+    let mut ingest_opts = IngestExternalFileOptions::default();
+    ingest_opts.set_move_files(true);
+
+    // A temporary directory on the same filesystem as the target, so ingested
+    // SST files can be moved (hard-linked) rather than copied.
+    let tmp_dir = target.join(".zebra-cache-import-tmp");
+    fs::create_dir_all(&tmp_dir).wrap_err("failed to create import temp directory")?;
+
+    let mut current_cf: Option<String> = None;
+    let mut buffer: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut buffer_bytes: u64 = 0;
+    let mut chunk_index: u64 = 0;
+    let mut total_entries: u64 = 0;
+    let mut cf_count: u64 = 0;
+
+    loop {
+        match read_u8(&mut reader)? {
+            TAG_CF => {
+                // Flush the previous column family before switching.
+                if let Some(name) = &current_cf {
+                    flush_chunk(&db, name, &mut buffer, &mut buffer_bytes, &tmp_dir, &opts, &ingest_opts, &mut chunk_index)?;
+                }
+
+                let name = String::from_utf8(read_bytes_u32(&mut reader)?)
+                    .wrap_err("column family name is not valid UTF-8")?;
+                if name != "default" && db.cf_handle(&name).is_none() {
+                    db.create_cf(&name, &opts)
+                        .wrap_err_with(|| format!("failed to create column family {name:?}"))?;
+                }
+                eprintln!("Loading column family {name:?} ...");
+                current_cf = Some(name);
+                cf_count += 1;
+            }
+
+            TAG_ENTRY => {
+                let cf = current_cf
+                    .as_ref()
+                    .ok_or_else(|| eyre!("entry record before any column family in stream"))?
+                    .clone();
+                let key = read_bytes_u64(&mut reader)?;
+                let value = read_bytes_u64(&mut reader)?;
+                buffer_bytes += (key.len() + value.len()) as u64;
+                buffer.push((key, value));
+                total_entries += 1;
+
+                if buffer_bytes >= chunk_bytes {
+                    flush_chunk(&db, &cf, &mut buffer, &mut buffer_bytes, &tmp_dir, &opts, &ingest_opts, &mut chunk_index)?;
+                }
+            }
+
+            TAG_END => {
+                if let Some(name) = current_cf.take() {
+                    flush_chunk(&db, &name, &mut buffer, &mut buffer_bytes, &tmp_dir, &opts, &ingest_opts, &mut chunk_index)?;
+                }
+                break;
+            }
+
+            other => bail!("invalid record tag {other:#x} in export stream"),
+        }
+    }
+
+    // Write Zebra's version file so zebrad recognises the database format.
+    if let Some(version) = db_version {
+        fs::write(target.join("version"), version).wrap_err("failed to write version file")?;
+    }
+
+    drop(db);
+    fs::remove_dir_all(&tmp_dir).ok();
+
+    Ok(LoadStats {
+        entries: total_entries,
+        column_families: cf_count,
+    })
+}
+
+/// Write the buffered entries as one SST file and ingest it into `cf_name`.
+///
+/// The buffer is already in sorted key order (it came from a sorted export), and
+/// successive chunks for a column family hold disjoint, ascending key ranges, so
+/// each ingests cleanly into the bottom level.
+#[allow(clippy::too_many_arguments)]
+fn flush_chunk(
+    db: &DBWithThreadMode<SingleThreaded>,
+    cf_name: &str,
+    buffer: &mut Vec<(Vec<u8>, Vec<u8>)>,
+    buffer_bytes: &mut u64,
+    tmp_dir: &Path,
+    opts: &Options,
+    ingest_opts: &IngestExternalFileOptions,
+    chunk_index: &mut u64,
+) -> Result<()> {
+    if buffer.is_empty() {
+        return Ok(());
+    }
+
+    let cf = db
+        .cf_handle(cf_name)
+        .ok_or_else(|| eyre!("missing column family {cf_name:?} while loading"))?;
+
+    let sst_path = tmp_dir.join(format!("chunk-{chunk_index:08}.sst"));
+    {
+        let mut writer = SstFileWriter::create(opts);
+        writer
+            .open(&sst_path)
+            .wrap_err("failed to open SST chunk for writing")?;
+        for (key, value) in buffer.iter() {
+            writer.put(key, value).wrap_err("failed to write SST entry")?;
+        }
+        writer.finish().wrap_err("failed to finalize SST chunk")?;
+    }
+
+    db.ingest_external_file_cf_opts(&cf, ingest_opts, vec![&sst_path])
+        .wrap_err_with(|| format!("failed to ingest chunk into column family {cf_name:?}"))?;
+
+    // With move_files the SST is consumed, but clean up if a copy was made.
+    fs::remove_file(&sst_path).ok();
+
+    *chunk_index += 1;
+    buffer.clear();
+    *buffer_bytes = 0;
+    Ok(())
+}
+
 // Shared helpers
 
 /// Pull the next entry from a RocksDB iterator, turning iteration errors into a
@@ -595,6 +938,81 @@ fn read_db_version(dir: &Path) -> Option<String> {
         .ok()
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
+}
+
+/// Write a `u32` length prefix (little-endian) followed by `bytes`.
+fn write_bytes_u32<W: Write>(writer: &mut W, bytes: &[u8]) -> std::io::Result<()> {
+    writer.write_all(&(bytes.len() as u32).to_le_bytes())?;
+    writer.write_all(bytes)
+}
+
+/// Write a `u64` length prefix (little-endian) followed by `bytes`.
+fn write_bytes_u64<W: Write>(writer: &mut W, bytes: &[u8]) -> std::io::Result<()> {
+    writer.write_all(&(bytes.len() as u64).to_le_bytes())?;
+    writer.write_all(bytes)
+}
+
+/// Read a single byte from `reader`.
+fn read_u8<R: Read>(reader: &mut R) -> Result<u8> {
+    let mut buf = [0u8; 1];
+    reader
+        .read_exact(&mut buf)
+        .wrap_err("unexpected end of export stream")?;
+    Ok(buf[0])
+}
+
+/// Read a little-endian `u32` from `reader`.
+fn read_u32<R: Read>(reader: &mut R) -> Result<u32> {
+    let mut buf = [0u8; 4];
+    reader
+        .read_exact(&mut buf)
+        .wrap_err("unexpected end of export stream")?;
+    Ok(u32::from_le_bytes(buf))
+}
+
+/// Read a little-endian `u64` from `reader`.
+fn read_u64<R: Read>(reader: &mut R) -> Result<u64> {
+    let mut buf = [0u8; 8];
+    reader
+        .read_exact(&mut buf)
+        .wrap_err("unexpected end of export stream")?;
+    Ok(u64::from_le_bytes(buf))
+}
+
+/// Read a `u32`-length-prefixed byte string.
+fn read_bytes_u32<R: Read>(reader: &mut R) -> Result<Vec<u8>> {
+    let len = read_u32(reader)? as usize;
+    let mut buf = vec![0u8; len];
+    reader
+        .read_exact(&mut buf)
+        .wrap_err("unexpected end of export stream")?;
+    Ok(buf)
+}
+
+/// Read a `u64`-length-prefixed byte string.
+fn read_bytes_u64<R: Read>(reader: &mut R) -> Result<Vec<u8>> {
+    let len = read_u64(reader)? as usize;
+    let mut buf = vec![0u8; len];
+    reader
+        .read_exact(&mut buf)
+        .wrap_err("unexpected end of export stream")?;
+    Ok(buf)
+}
+
+/// Format a byte count in human-readable units.
+fn human_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.2} {}", UNITS[unit])
+    }
 }
 
 /// Format up to 32 bytes of `key` as hex for display, with an ellipsis if longer.
@@ -791,5 +1209,116 @@ mod tests {
         assert_eq!(resolve_db_dir(&nested).unwrap(), nested);
 
         fs::remove_dir_all(&root).ok();
+    }
+
+    /// Export a database directory to an in-memory byte stream.
+    fn export_to_vec(dir: &Path) -> (Vec<u8>, String) {
+        let mut buf = Vec::new();
+        let (digest, _bytes, _entries) = write_export(dir, &mut buf).unwrap();
+        (buf, digest)
+    }
+
+    /// The export stream is byte-identical for two databases with the same
+    /// logical contents, regardless of insertion order or RocksDB internals.
+    /// This is the property that makes the artifact reproducible across nodes.
+    #[test]
+    fn export_is_reproducible() {
+        let a = temp_db_path();
+        let b = temp_db_path();
+
+        write_db(
+            &a,
+            &[
+                ("default", vec![]),
+                ("blocks", vec![kv("a", "1"), kv("b", "2"), kv("c", "3")]),
+                ("headers", vec![kv("h2", "y"), kv("h1", "x")]),
+            ],
+        );
+        // Same logical contents, different insertion order and CF order.
+        write_db(
+            &b,
+            &[
+                ("headers", vec![kv("h1", "x"), kv("h2", "y")]),
+                ("blocks", vec![kv("c", "3"), kv("a", "1"), kv("b", "2")]),
+                ("default", vec![]),
+            ],
+        );
+
+        let (stream_a, digest_a) = export_to_vec(&a);
+        let (stream_b, digest_b) = export_to_vec(&b);
+
+        assert_eq!(stream_a, stream_b, "export streams must be byte-identical");
+        assert_eq!(digest_a, digest_b, "stream digests must match");
+        assert!(stream_a.starts_with(EXPORT_MAGIC));
+
+        fs::remove_dir_all(&a).ok();
+        fs::remove_dir_all(&b).ok();
+    }
+
+    /// dump -> load -> dump round-trips: the reconstructed cache has identical
+    /// logical contents and produces the same export stream and digest. A tiny
+    /// chunk size forces multiple SSTs per column family during ingest.
+    #[test]
+    fn dump_load_roundtrip_is_lossless() {
+        let src = temp_db_path();
+        write_db(
+            &src,
+            &[
+                ("default", vec![]),
+                (
+                    "blocks",
+                    (0u32..50)
+                        .map(|i| kv(&format!("block-{i:04}"), &format!("value-{i}")))
+                        .collect(),
+                ),
+                ("empty_cf", vec![]),
+                ("tx", vec![kv("t1", "data"), kv("t2", "more")]),
+            ],
+        );
+
+        let (src_stream, src_digest) = export_to_vec(&src);
+
+        // Load with a 1 KiB chunk so the 50-entry "blocks" CF spans many SSTs.
+        let target = temp_db_path();
+        let stats =
+            load_stream(std::io::Cursor::new(src_stream.clone()), &target, 1024).unwrap();
+        assert_eq!(stats.entries, 52);
+
+        let (target_stream, target_digest) = export_to_vec(&target);
+        assert_eq!(src_stream, target_stream, "round-tripped stream differs");
+        assert_eq!(src_digest, target_digest);
+
+        // The logical digests also match, and every CF compares equal.
+        assert_eq!(
+            digest_cache(&src).unwrap().root_digest,
+            digest_cache(&target).unwrap().root_digest
+        );
+        let db_src = open_read_only(&src).unwrap();
+        let db_target = open_read_only(&target).unwrap();
+        for name in ["default", "blocks", "tx"] {
+            assert!(compare_column_family(&db_src, &db_target, name, 10)
+                .unwrap()
+                .is_match());
+        }
+
+        fs::remove_dir_all(&src).ok();
+        fs::remove_dir_all(&target).ok();
+    }
+
+    /// `load` writes Zebra's `version` file through so the cache is recognised.
+    #[test]
+    fn load_restores_version_file() {
+        let src = temp_db_path();
+        write_db(&src, &[("blocks", vec![kv("a", "1")])]);
+        fs::write(src.join("version"), "0.0").unwrap();
+
+        let (stream, _digest) = export_to_vec(&src);
+
+        let target = temp_db_path();
+        load_stream(std::io::Cursor::new(stream), &target, 1 << 20).unwrap();
+        assert_eq!(fs::read_to_string(target.join("version")).unwrap(), "0.0");
+
+        fs::remove_dir_all(&src).ok();
+        fs::remove_dir_all(&target).ok();
     }
 }
