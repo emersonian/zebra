@@ -93,6 +93,11 @@ message LightdInfo {
     string zcashdBuild = 13;            // example: "v4.1.1-877212414"
     string zcashdSubversion = 14;       // example: "/MagicBean:4.1.1/"
     string donationAddress = 15;        // Zcash donation UA address
+
+    // Fields 16 and 17 are `upgradeName` and `upgradeHeight` upstream. They are left
+    // free here, so a client that knows them reads them as unset rather than wrong.
+
+    string lightwalletProtocolVersion = 18; // version of https://github.com/zcash/lightwallet-protocol served by this server
 }
 
 // TransparentAddressBlockFilter restricts the results to the given address

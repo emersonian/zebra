@@ -248,6 +248,9 @@ pub struct LightdInfo {
     /// Zcash donation UA address
     #[prost(string, tag = "15")]
     pub donation_address: ::prost::alloc::string::String,
+    /// version of <https://github.com/zcash/lightwallet-protocol> served by this server
+    #[prost(string, tag = "18")]
+    pub lightwallet_protocol_version: ::prost::alloc::string::String,
 }
 /// TransparentAddressBlockFilter restricts the results to the given address
 /// or block range.

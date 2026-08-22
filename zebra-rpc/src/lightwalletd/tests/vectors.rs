@@ -29,6 +29,7 @@ use zebra_test::{
 use crate::{
     lightwalletd::{
         self, compact_tx_streamer_client::CompactTxStreamerClient, BlockId, CompactTx, Empty,
+        LIGHTWALLET_PROTOCOL_VERSION,
     },
     methods::RpcImpl,
 };
@@ -373,6 +374,61 @@ async fn mempool_stream_re_reads_the_mempool_after_lagging() -> Result<()> {
 }
 
 /// Returns a mempool response with no transactions in it.
+/// `GetLightdInfo` must tell clients which lightwallet protocol version Zebra serves.
+///
+/// The field is how a client learns what it may ask for. Leaving it empty is not a
+/// neutral default: the specification makes a client that reads no version assume the
+/// oldest protocol, so an unpopulated field is indistinguishable from a server that
+/// predates it, and a capability probe has no choice but to refuse anything newer.
+#[tokio::test]
+async fn get_lightd_info_reports_the_lightwallet_protocol_version() -> Result<()> {
+    let _init_guard = zebra_test::init();
+
+    let (_server_task, mut client, mut read_state, _mempool, _chain_tip_sender, _mempool_change) =
+        start_server_and_get_client().await?;
+
+    let request_task = tokio::spawn(async move { client.get_lightd_info(Empty {}).await });
+
+    // `GetLightdInfo` calls `getblockchaininfo`, which reads the disk usage, the tip pool
+    // values and the chain info, and then `getinfo`, which reads the chain info again for
+    // the difficulty. Both callers ask for a default difficulty, so the chain info reads
+    // can fail without failing the request, and none of these responses reach the field
+    // under test.
+    read_state
+        .expect_request(ReadRequest::UsageInfo)
+        .await
+        .respond(ReadResponse::UsageInfo(0));
+
+    read_state
+        .expect_request(ReadRequest::TipPoolValues)
+        .await
+        .respond(Err(BoxError::from("no chain tip in this test")));
+
+    // One chain info read for `getblockchaininfo`, one for `getinfo`.
+    for _ in 0..2 {
+        read_state
+            .expect_request(ReadRequest::ChainInfo)
+            .await
+            .respond(Err(BoxError::from("no chain info in this test")));
+    }
+
+    let lightd_info = request_task
+        .await
+        .expect("the request task should not panic")?
+        .into_inner();
+
+    assert!(
+        !lightd_info.lightwallet_protocol_version.is_empty(),
+        "GetLightdInfo must name a protocol version, so a client can act on it",
+    );
+    assert_eq!(
+        lightd_info.lightwallet_protocol_version, LIGHTWALLET_PROTOCOL_VERSION,
+        "GetLightdInfo should report the protocol version Zebra serves",
+    );
+
+    Ok(())
+}
+
 fn empty_mempool_response() -> mempool::Response {
     mempool::Response::FullTransactions {
         transactions: Vec::new(),

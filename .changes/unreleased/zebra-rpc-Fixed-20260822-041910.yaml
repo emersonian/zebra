@@ -1,0 +1,4 @@
+project: zebra-rpc
+kind: Fixed
+body: '`GetLightdInfo` now reports `lightwalletProtocolVersion`, the field a light client reads to learn which version of the [lightwallet protocol](https://github.com/zcash/lightwallet-protocol) a server implements. Zebra''s copy of `LightdInfo` did not define the field, so clients always read it as the empty string, which the specification makes them treat as the oldest protocol: a capability probe could not tell Zebra apart from a server predating the field, and had to fall back to the least capable behavior or to an out-of-band assertion from the operator. Zebra serves protocol v0.3.6, so that is the reported value; it is a constant that must only be raised once Zebra serves everything a later version specifies.'
+time: 2026-08-22T04:19:10.000000000Z

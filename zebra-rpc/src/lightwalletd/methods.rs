@@ -31,7 +31,7 @@ use super::{
     Balance, BlockId, BlockRange, ChainSpec, CompactBlock, CompactTx, Duration, Empty, Exclude,
     GetAddressUtxosArg, GetAddressUtxosReply, GetAddressUtxosReplyList, GetSubtreeRootsArg,
     LightdInfo, PingResponse, RawTransaction, SendResponse, ShieldedProtocol, SubtreeRoot,
-    TransparentAddressBlockFilter, TreeState, TxFilter,
+    TransparentAddressBlockFilter, TreeState, TxFilter, LIGHTWALLET_PROTOCOL_VERSION,
 };
 
 /// The maximum number of messages that can be queued to be streamed to a client.
@@ -594,6 +594,9 @@ where
             zcashd_build: info.build().clone(),
             zcashd_subversion: info.subversion().clone(),
             donation_address: String::new(),
+            // The protocol Zebra serves, which clients check before making requests
+            // that a server implementing an older version would not understand.
+            lightwallet_protocol_version: LIGHTWALLET_PROTOCOL_VERSION.to_string(),
         };
 
         Ok(Response::new(lightd_info))

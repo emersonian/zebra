@@ -28,6 +28,29 @@ pub use wire::*;
 pub(crate) const FILE_DESCRIPTOR_SET: &[u8] =
     tonic::include_file_descriptor_set!("lightwalletd_descriptor");
 
+/// The version of the [lightwallet protocol] Zebra serves, reported to clients in
+/// [`LightdInfo::lightwallet_protocol_version`].
+///
+/// It describes the protocol, not the build, so unlike the other `LightdInfo` version
+/// fields it is a constant rather than something derived from the node version.
+///
+/// Clients read it to decide which requests a server understands, so an empty value is
+/// not a neutral default: the specification requires a client that cannot read a version
+/// to assume the oldest protocol, which is why this must always name a version Zebra
+/// actually serves in full, and must only be raised once it does.
+///
+/// Zebra serves v0.3.6. The proto files under `proto/` are the canonical v0.3.6 ones plus
+/// the Ironwood fields from v0.5.0, which are additive and use the field numbers v0.5.0
+/// assigns, so they do not conflict with a client built against either version. The
+/// v0.4.0 additions are not served: `BlockRange.poolTypes`, the transparent
+/// `CompactTx.vin` and `CompactTx.vout` fields, and the `Exclude` to
+/// `GetMempoolTxRequest` rename. A client is required to check this field before asking
+/// for non-default pool types, so claiming v0.4.0 or later here would invite requests
+/// for data Zebra cannot return.
+///
+/// [lightwallet protocol]: https://github.com/zcash/lightwallet-protocol
+pub const LIGHTWALLET_PROTOCOL_VERSION: &str = "v0.3.6";
+
 /// The number of bytes of an encrypted note ciphertext included in compact
 /// outputs and actions, from the `compact_formats.proto` specification.
 const COMPACT_CIPHERTEXT_SIZE: usize = 52;
